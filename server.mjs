@@ -2015,26 +2015,59 @@ async function speedProbe(req, res, ctx) {
   const model = String(input?.model ?? "").trim() || DS41_MODEL_ID
   const retest = input?.retest === true
 
-  // 选号：显式 uids 优先；否则所有「可用」号（与批量检测同口径）。
-  /** @type {string[]} */
-  let uids
+  // 选号：显式 uids 优先；否则全部账号。**只有 DS4.1 路由 clean 的号才真发请求测速**；
+  // 其余（routed / expired / exhausted / 未检测）直接写速率 0，不再浪费积分去测。
+  const all = [...new Map(readMagpieAuth(ctx.configDir).map((a) => [String(a.uid), a])).values()]
+  /** @type {any[]} */
+  let chosen = all
   if (Array.isArray(input?.uids) && input.uids.length > 0) {
-    uids = [...new Set(input.uids.map((v) => String(v ?? "").trim()).filter(Boolean))]
-  } else {
-    uids = (await usableAccounts(ctx)).map((a) => String(a.uid))
-  }
-  // 测试过的跳过：速率缓存里已有 lastSpeed 的号不再测（除非 retest）。
-  if (!retest) {
-    const table = readSpeedCache(ctx.configDir)
-    const tested = new Set(Object.values(table?.accounts ?? {}).map((e) => String(e?.account ?? "")))
-    uids = uids.filter((uid) => !tested.has(phoneOf(ctx, uid)))
-  }
-  if (uids.length === 0) {
-    return sendJson(res, 200, { ok: true, jobId: "", total: 0, concurrency, skipped: "全部号都已测试过（要重测请勾选「重新测试」）" })
+    const want = new Set(input.uids.map((v) => String(v ?? "").trim()).filter(Boolean))
+    chosen = all.filter((a) => want.has(String(a.uid)))
   }
 
-  const job = startRefreshJob(ctx, "speed", uids, concurrency, (uid) => probeOneAccount(ctx, uid, model))
-  return sendJson(res, 200, { ok: true, jobId: job.jobId, total: uids.length, concurrency, model })
+  const mods = await ensureRouteModules(ctx)
+  /** @type {Record<string, any>} */
+  let state = {}
+  if (mods) {
+    const read = mods.readRouteState(ctx.configDir)
+    const raw = read && typeof read === "object" && "data" in read ? read.data : read
+    if (isPlainObject(raw)) state = raw
+  }
+
+  /** @type {string[]} */
+  const cleanUids = []
+  /** @type {string[]} */
+  const zeroUids = []
+  for (const a of chosen) {
+    const verdict = state[String(a.uid)]?.verdict
+    if (verdict === "clean") cleanUids.push(String(a.uid))
+    else zeroUids.push(String(a.uid))
+  }
+
+  // 不正常（非 clean）的号：速率直接写 0，不发请求。
+  for (const uid of zeroUids) mergeZeroIntoCache(ctx, uid)
+
+  // 测试过的跳过：clean 号里已经测过的（source=probe）不再测，除非 retest。
+  let probeUids = cleanUids
+  if (!retest) {
+    const table = readSpeedCache(ctx.configDir)
+    const tested = new Set(
+      Object.values(table?.accounts ?? {})
+        .filter((e) => String(e?.source ?? "") === "probe")
+        .map((e) => String(e?.account ?? "")),
+    )
+    probeUids = cleanUids.filter((uid) => !tested.has(phoneOf(ctx, uid)))
+  }
+
+  if (probeUids.length === 0) {
+    return sendJson(res, 200, {
+      ok: true, jobId: "", total: 0, zeroed: zeroUids.length, concurrency,
+      skipped: `没有需要测速的 clean 号（非 clean 已直接写 0：${zeroUids.length} 个；要重测请勾选「重新测试」）`,
+    })
+  }
+
+  const job = startRefreshJob(ctx, "speed", probeUids, concurrency, (uid) => probeOneAccount(ctx, uid, model))
+  return sendJson(res, 200, { ok: true, jobId: job.jobId, total: probeUids.length, zeroed: zeroUids.length, concurrency, model })
 }
 
 /**
@@ -2078,10 +2111,59 @@ async function probeOneAccount(ctx, uid, model) {
     // 说明这个号被上游改了路由 —— **顺带更新 DS4.1 路由判定**，让它在「路由」页
     // 立刻变成 routed，而不是继续被派 DS4.1 的活。
     await applyProbeRoute(ctx, uid, model, served)
+    // 路由不正常（实际服务的不是请求的模型）→ 速率直接写 0，不记这次测出来的数
+    if (served.toLowerCase() !== model.toLowerCase()) {
+      mergeZeroIntoCache(ctx, uid)
+      return { speed: 0, out: result.out, flowMs: result.flowMs, ttftMs: result.ttftMs, totalMs: result.totalMs, model: served, note: `路由不正常（实际 ${served}），速率置 0` }
+    }
     mergeProbeIntoCache(ctx, { account: phoneOf(ctx, uid) || String(uid), model: served, speed: result.speed, at: Date.now() })
     return { speed: result.speed, out: result.out, flowMs: result.flowMs, ttftMs: result.ttftMs, totalMs: result.totalMs, model: served, basis: result.basis }
   } catch (e) {
     return { error: sanitizeError(e, session).slice(0, 200) }
+  }
+}
+
+/**
+ * 把「非 clean（路由不正常）」的号的速率直接写成 0 —— 不测、不发请求。
+ *
+ * 这些号本来就不该被派 DS4.1 的活；速率写 0 让它在速率列显示「0 tok/s · 已跳过」，
+ * 与「按速率跳过慢号」的判定合流，不用再单独维护一份名单。
+ *
+ * @param {any} ctx
+ * @param {string} uid
+ */
+function mergeZeroIntoCache(ctx, uid) {
+  const current = readSpeedCache(ctx.configDir) ?? { updatedAt: 0, b: {}, accounts: {} }
+  const account = phoneOf(ctx, uid) || String(uid)
+  // 用路由状态里该号实际被判到的模型当 key 的 model 部分；没有就退回 DS4.1
+  const keyModel = readRouteServedModel(ctx, uid) || DS41_MODEL_ID
+  const key = keyModel + "|" + account
+  const prev = isPlainObject(current.accounts[key]) ? current.accounts[key] : {}
+  const at = Date.now()
+  current.accounts[key] = {
+    model: keyModel,
+    account,
+    lastSpeed: 0,
+    lastAt: at,
+    calls: Number(prev.calls) || 0,
+    verdict: "slow",
+    source: "route",
+    testedAt: at,
+  }
+  current.updatedAt = at
+  const wrote = writeSpeedCache(ctx.configDir, current)
+  if (!wrote.ok) ctx.log?.warn?.(`loomy panel: 写 0 速率缓存失败: ${wrote.error}`)
+}
+
+/** 读路由状态里该号的 servedModel（给写 0 的速率行挑一个模型名）。 */
+function readRouteServedModel(ctx, uid) {
+  try {
+    const read = ctx.routeModules?.readRouteState?.(ctx.configDir)
+    const raw = read && typeof read === "object" && "data" in read ? read.data : read
+    const entry = isPlainObject(raw) ? raw[String(uid)] : null
+    return String(entry?.servedModel ?? "").trim()
+  } catch {
+    return ""
   }
 }
 

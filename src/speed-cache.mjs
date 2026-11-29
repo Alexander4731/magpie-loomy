@@ -108,7 +108,7 @@ export function readSpeedCache(configDir) {
       // 这一条是「面板测速」写的（真发过一次请求）还是「刷新速率」算的（读账本）。
       // 两者数**可比**（同一个 out/flow_ms 口径），但来源不同要能说清 ——
       // 面板用它区分「测过」与「算过」，不去重测同一个号。
-      source: String(/** @type {any} */ (value).source ?? "") === "probe" ? "probe" : "ledger",
+      source: (() => { const s = String(/** @type {any} */ (value).source ?? ""); return s === "probe" ? "probe" : s === "route" ? "route" : "ledger" })(),
       testedAt: Number(/** @type {any} */ (value).testedAt) || 0,
       // 只认三档；认不出的（旧版本写进来的别的词）当 unknown —— 不能当 normal 放行，
       // 也不能当 slow 摘掉。unknown 是唯一安全的兜底。

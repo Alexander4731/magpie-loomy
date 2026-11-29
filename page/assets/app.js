@@ -614,7 +614,9 @@ async function startJob(kind, uids, extra) {
   // 之前硬编码「并发 2」，用户把并发调到 20 之后这句就是错的。
   const conc = Number(started.concurrency) || 0
   const limiter = conc > 0 ? `并发 ${conc} + 每次 300ms` : "服务端限速"
-  log(JOB_LABEL[kind], `开始 ${started.total} 个账号（${limiter}）`)
+  const zeroed = Number(started.zeroed) || 0
+  const zeroNote = zeroed > 0 ? `，另有 ${zeroed} 个路由不正常的号已直接写 0` : ""
+  log(JOB_LABEL[kind], `开始 ${started.total} 个账号（${limiter}）${zeroNote}`)
   render()
   void pollJob(kind)
   return started
@@ -668,6 +670,8 @@ async function pollJob(kind) {
     if (kind === "speed" && !result.error && Number(result.speed) > 0) {
       const basis = result.basis === "stream" ? "流式" : "整体"
       log(JOB_LABEL[kind], `✓ ${who}：${num(result.speed)} tok/s（${basis} out ${num(result.out)} / ${(Number(result.flowMs) / 1000).toFixed(1)}s，首字 ${(Number(result.ttftMs) / 1000).toFixed(1)}s，模型 ${result.model || "?"}）`)
+    } else if (kind === "speed" && result.note) {
+      log(JOB_LABEL[kind], `⚠ ${who}：${result.note}`)
     } else if (result.error || result.ok === false) {
       log(JOB_LABEL[kind], `✗ ${who}：${result.error || result.message || "失败"}`)
     } else if (result.message) {
@@ -806,20 +810,26 @@ function speedMarkup(a) {
   const entry = speedEntryOf(a)
   // 面板「测试速率」写进来的行是 `verdict: unknown`（一次测速不构成 slow/normal 判定，
   // 判定要中位数），但它**确实有一个实测速率**。所以这里先看有没有数，再看 verdict。
-  const hasSpeed = entry && entry.lastSpeed != null && Number.isFinite(Number(entry.lastSpeed)) && Number(entry.lastSpeed) > 0
+  const hasSpeed = entry && entry.lastSpeed != null && Number.isFinite(Number(entry.lastSpeed))
   if (!hasSpeed) {
     return '<span class="muted" title="没有可用的速率记录：还没测过（不会自动去测，点「测试速率」或「刷新速率」）">—</span>'
   }
   const rate = `${Number(entry.lastSpeed).toFixed(1)} tok/s`
   const mid = Number(state.speed.b?.[entry.model])
+  const sourceText = entry.source === "probe"
+    ? "来源 面板测速（真发过一次请求）"
+    : entry.source === "route"
+      ? "来源 路由不正常（未测，直接记 0）"
+      : "来源 magpie 账本"
   const detail = [
     `模型 ${entry.model}`,
-    entry.source === "probe" ? "来源 面板测速（真发过一次请求）" : "来源 magpie 账本",
+    sourceText,
     `最近一次 ${clock(entry.lastAt) || "—"}`,
     `样本 ${num(entry.calls)} 次`,
     Number.isFinite(mid) ? `该模型中位数 ${mid.toFixed(1)} tok/s` : "",
     entry.verdict === "slow" ? "低于中位数×0.7 ⇒ 有别的号能接时这个号不报该模型" : "",
   ].filter(Boolean).join(" · ")
+  if (Number(entry.lastSpeed) <= 0) return `<span class="error" title="${esc(detail)}">0 tok/s · 路由不正常，已跳过</span>`
   if (entry.verdict === "slow") return `<span class="error" title="${esc(detail)}">${esc(rate)} ⚠️已跳过</span>`
   // 测过但还没形成判定（verdict=unknown）：速率照常显示，加个标记区分「实测」与「判定过」
   if (entry.verdict !== "normal") return `<span class="muted" title="${esc(detail)}">${esc(rate)} · 已测</span>`
