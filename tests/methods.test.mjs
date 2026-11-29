@@ -34,7 +34,11 @@ test("四种登录方式的标签都带中文", () => {
 test("粘贴 session：成功时返回 oauth + access（不是 api + key）", async () => {
   const m = makeMethods({ fetchImpl: okUpstream() })
   const paste = m.find((x) => x.label.includes("粘贴"))
-  const r = await paste.authorize({ session: SESSION })
+  // 契约：authorize 只返回 {url, callback}；结果从 callback 拿
+  const flow = await paste.authorize({ session: SESSION })
+  assert.equal(typeof flow.callback, "function", "oauth authorize 必须给 callback")
+  assert.ok(flow.url)
+  const r = await flow.callback()
   assert.equal(r.type, "success")
 
   // ⚠ 这条是实测钉死的：type=api 的凭证 magpie 不会调 auth.usage，
@@ -62,7 +66,8 @@ test("粘贴 session：上游说登录失效时返回 failed", async () => {
   }
   const m = makeMethods({ fetchImpl: bad })
   const paste = m.find((x) => x.label.includes("粘贴"))
-  const r = await paste.authorize({ session: SESSION })
+  const flow = await paste.authorize({ session: SESSION })
+  const r = await flow.callback()
   assert.equal(r.type, "failed")
   assert.match(r.error, /登录已失效|无效/)
 })
@@ -70,7 +75,8 @@ test("粘贴 session：上游说登录失效时返回 failed", async () => {
 test("粘贴 session：账号名优先手机号", async () => {
   const m = makeMethods({ fetchImpl: okUpstream() })
   const paste = m.find((x) => x.label.includes("粘贴"))
-  const r = await paste.authorize({ session: SESSION, phone: "138****0000" })
+  const flow = await paste.authorize({ session: SESSION, phone: "138****0000" })
+  const r = await flow.callback()
   assert.equal(r.accountId, "138****0000")
 })
 
@@ -139,7 +145,12 @@ test("手机号：完整流程（ask 拿到 msgid → authorize 换到 session�
   await sms.ask({})
   await sms.ask({ phone: "13800000000" })
 
-  const r = await sms.authorize({ phone: "13800000000", code: "123456" })
+  // ⚠ 契约：authorize 只能返回 {url, callback} 或 {type:"failed"}，不能直接返回 success
+  const flow = await sms.authorize({ phone: "13800000000", code: "123456" })
+  assert.equal(flow.type, undefined, "authorize 不能直接返回 {type:success}")
+  assert.equal(typeof flow.callback, "function", "必须给 callback 让 magpie 收尾")
+  assert.ok(flow.url)
+  const r = await flow.callback()
   assert.equal(r.type, "success")
   assert.ok(r.access)
   assert.equal(r.expires, 0)
@@ -154,3 +165,20 @@ test("手机号：没走 ask 就拿不到 msgid，如实说会话过期", async 
   assert.equal(r.type, "failed")
   assert.match(r.error, /过期|msgid/)
 })
+
+test("手机号：authorize 立刻返回（不在里面发请求，换码放到 callback）", async () => {
+  let called = 0
+  const fetchImpl = async () => {
+    called += 1
+    return new Response(JSON.stringify({ code: "000000", desc: "ok", data: { msgid: "m1", session: "a".repeat(32), userid: "u1" } }), { status: 200 })
+  }
+  const m = makeMethods({ fetchImpl })
+  const sms = m.find((x) => x.label.includes("手机号"))
+  await sms.ask({})
+  await sms.ask({ phone: "13800000000" }) // 这一步发码（1 次）
+  called = 0
+  const flow = await sms.authorize({ phone: "13800000000", code: "123456" })
+  assert.equal(called, 0, "authorize 里不能有网络请求（会转圈/死锁）")
+  assert.equal(typeof flow.callback, "function")
+})
+

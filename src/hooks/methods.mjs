@@ -263,16 +263,28 @@ export function makeMethods(opts = {}) {
         return { type: "failed", error: "登录会话已过期（没有记录到 msgid），请重新发起" }
       }
 
-      let cred
-      try {
-        cred = await new AccountGateway({ fetchImpl: doFetch }).login(phone, code, msgid)
-      } catch (e) {
-        return { type: "failed", error: String(e?.message ?? e) }
-      } finally {
-        pending.delete(state)
+      // ⚠ 契约铁律（PLUGIN-SPEC 第 4 行）：authorize 只能返回
+      //   {url, instructions?, callback?, opened?} 或 {type:"failed"}，
+      //   **不能**直接返回 {type:"success"} —— 直接返回会被 magpie 当成
+      //   「既没 url 也没失败」，登录界面没反应（Linux 上只能用短信，于是必然踩到）。
+      //   这里照「本机客户端登录态」那条的写法：opened:true + about:blank + callback，
+      //   把真正联网换 session 的动作放到 callback（authorize 立刻返回）。
+      return {
+        url: "about:blank",
+        instructions: `正在登录 ${phone}…`,
+        method: "auto",
+        opened: true,
+        async callback() {
+          try {
+            const cred = await new AccountGateway({ fetchImpl: doFetch }).login(phone, code, msgid)
+            return finish(cred)
+          } catch (e) {
+            return { type: "failed", error: String(e?.message ?? e) }
+          } finally {
+            pending.delete(state)
+          }
+        },
       }
-
-      return finish(cred)
     },
   }
 
@@ -296,23 +308,30 @@ export function makeMethods(opts = {}) {
         log.warn?.(`loomy: 粘贴的 session 不是 32 位小写 hex（实测形态如此），仍按原样使用`)
       }
 
-      try {
-        await verifySession(baseUrl, session, doFetch)
-      } catch (e) {
-        return { type: "failed", error: `session 无效或已过期（拉取模型目录失败）: ${e?.message ?? e}` }
+      const phone = String(inputs?.phone ?? "").trim()
+      // 契约：oauth 的 authorize 必须给 {url, callback}（见宿 host.js:2819-2829），
+      // 不能直接返回 {type:"success"}（宿主会报「gave nothing to finish it with」）。
+      // 联网校验放到 callback，authorize 立刻返回。
+      return {
+        url: "about:blank",
+        instructions: "正在校验 session…",
+        method: "auto",
+        opened: true,
+        async callback() {
+          try {
+            await verifySession(baseUrl, session, doFetch)
+          } catch (e) {
+            return { type: "failed", error: `session 无效或已过期（拉取模型目录失败）: ${e?.message ?? e}` }
+          }
+          let cred
+          try {
+            cred = parseCredential({ session, phone })
+          } catch (e) {
+            return { type: "failed", error: String(e?.message ?? e) }
+          }
+          return finish(cred)
+        },
       }
-
-      let cred
-      try {
-        cred = parseCredential({
-          session,
-          phone: String(inputs?.phone ?? "").trim(),
-        })
-      } catch (e) {
-        return { type: "failed", error: String(e?.message ?? e) }
-      }
-
-      return finish(cred)
     },
   }
 

@@ -314,7 +314,8 @@ test("④ 粘贴 session 登录立即返回，探测挂起也不阻塞", async (
       : Response.json({ code: "000000", data: {} }),
   })
   const begin = Date.now()
-  const result = await paste(m).authorize({ session: S0 })
+  const flow = await paste(m).authorize({ session: S0 })
+  const result = await flow.callback()
   const elapsed = Date.now() - begin
   assert.equal(result.type, "success")
   assert.ok(elapsed < 100, `登录返回用了 ${elapsed}ms，探测被同步等待了`)
@@ -363,7 +364,8 @@ test("登录成功后在后台落盘，uid 取自登录结果 metadata", async (
       ? Response.json({ data: [{ id: "spark-x2.6" }] })
       : Response.json({ code: "000000", data: {} }),
   })
-  const result = await paste(m).authorize({ session: S0, phone: "138****0000" })
+  const flow = await paste(m).authorize({ session: S0, phone: "138****0000" })
+  const result = await flow.callback()
   assert.equal(result.type, "success")
   await until(() => writes.length > 0, "后台落盘")
   assert.equal(writes.length, 1)
@@ -385,7 +387,8 @@ test("登录后拿到 unknown 结论时不落盘（保留已有的有效结论�
       ? Response.json({ data: [{ id: "spark-x2.6" }] })
       : Response.json({ code: "000000", data: {} }),
   })
-  const result = await paste(m).authorize({ session: S0 })
+  const flow = await paste(m).authorize({ session: S0 })
+  const result = await flow.callback()
   assert.equal(result.type, "success")
   // 这条链路「什么都不做」，没有可等的信号：等一小段时间，确认确实没写
   await new Promise((r) => setTimeout(r, 50))
@@ -405,7 +408,8 @@ test("探测失败只 warn，登录结果照旧成功", async () => {
       ? Response.json({ data: [{ id: "spark-x2.6" }] })
       : Response.json({ code: "000000", data: {} }),
   })
-  const result = await paste(m).authorize({ session: S0 })
+  const flow = await paste(m).authorize({ session: S0 })
+  const result = await flow.callback()
   assert.equal(result.type, "success")
   await until(() => warns.some((w) => /路由探测失败/.test(w)), "warn 日志")
   assert.equal(result.access, S0)
@@ -419,7 +423,8 @@ test("探测模块不存在时登录照常，不抛异常（并行开发期）",
       ? Response.json({ data: [{ id: "spark-x2.6" }] })
       : Response.json({ code: "000000", data: {} }),
   })
-  const result = await paste(m).authorize({ session: S0 })
+  const flow = await paste(m).authorize({ session: S0 })
+  const result = await flow.callback()
   assert.equal(result.type, "success")
 })
 
