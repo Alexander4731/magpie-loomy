@@ -43,12 +43,12 @@ test("newTraceparent() 符合 W3C traceparent 格式，且每次都不一样", (
 
 // ── chatHeaders ────────────────────────────────────────────────────────
 
-test("chatHeaders() 装齐客户端的全部头（含 token 与 Authorization 同值）", () => {
+test("chatHeaders() 装齐客户端的全部头（**只发 Authorization**，不发 token）", () => {
   const h = new Headers()
   const trace = chatHeaders(h, { session: SESSION }, {})
 
   assert.equal(h.get("authorization"), `Bearer ${SESSION}`)
-  assert.equal(h.get("token"), SESSION, "两个鉴权头都发（客户端 session 模式就是这样）")
+  assert.equal(h.get("token"), null, "抓包实证：/chat/completions 头里没有 token，只发 Authorization")
   assert.equal(h.get("accept"), "*/*", "抓包实证：客户端发的是通配符，不是 application/json")
   assert.equal(h.get("content-type"), "application/json")
   assert.match(String(h.get("traceparent")), TRACEPARENT_PATTERN)
@@ -142,7 +142,7 @@ test("loader：宿主已设的 Authorization 被覆盖成与 session 相同的�
 
   const h = up.sent[0]
   assert.equal(h.get("authorization"), `Bearer ${SESSION}`)
-  assert.equal(h.get("token"), SESSION)
+  assert.equal(h.get("token"), null, "chat 只发 Authorization，不发 token")
   assert.equal(h.get("x-other"), "keep-me", "宿主/调用方的头必须保留")
 })
 
@@ -252,7 +252,7 @@ test("loader：X-Session-Affinity 形如 ses_<20 位>，同一 uid 稳定、不�
   const a1 = up1.sent[0].get("x-session-affinity")
   const a2 = up1.sent[1].get("x-session-affinity")
 
-  assert.match(String(a1), /^ses_[A-Za-z0-9]{20}$/)
+  assert.match(String(a1), /^ses_[A-Za-z0-9]{26}$/)
   assert.equal(a1, a2, "同一账号必须恒定（每请求随机会让上游看到「每次都是新会话」）")
 
   const up2 = capturingUpstream()
@@ -263,7 +263,7 @@ test("loader：X-Session-Affinity 形如 ses_<20 位>，同一 uid 稳定、不�
   await loader2.fetch(CHAT_URL, { method: "POST", body: BODY })
   const b1 = up2.sent[0].get("x-session-affinity")
 
-  assert.match(String(b1), /^ses_[A-Za-z0-9]{20}$/)
+  assert.match(String(b1), /^ses_[A-Za-z0-9]{26}$/)
   assert.notEqual(a1, b1, "不同账号必须不同（同一值等于所有人共用会话）")
 })
 

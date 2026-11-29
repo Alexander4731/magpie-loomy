@@ -105,7 +105,7 @@ export function pointsAuth(headers, auth) {
 //	loomy-version                    客户端版本
 //	X-Loomy-Request-Purpose          对话主链路固定 chat.message
 //	ChatId / MsgId / TurnId / InvokeOrigin   有值才发（缺失是常态）
-//	token + Authorization            session 模式两个都发
+//	Authorization                    对话**只发**这个（抓包实证：chat 头里没有 token）
 //
 // ⚠ 只做 **merge**：绝不删除调用方/宿主已经设过的头（宿主注入的
 // `Authorization` 值相同则覆盖，`X-*` 之类一律保留）。
@@ -142,9 +142,10 @@ export function newTraceparent() {
  * @returns {Headers}
  */
 export function chatHeaders(headers, auth, opts = {}) {
-  // 鉴权：session 模式**两个都发**（客户端 `useSessionAuth` 分支就是这么做的）
+  // 鉴权：**只发 Authorization**。抓包实证（v0.9.39，/chat/completions）：请求头里
+  // 只有 `authorization: Bearer`，**没有 `token`**。`token` 那条轨只用于 /models、
+  // 积分网关与生图（见 modelsAuth / pointsAuth / imageAuth）。
   headers.set("Authorization", `Bearer ${auth.session}`)
-  headers.set("token", auth.session)
 
   // 客户端固定/半固定头
   // ⚠ `Accept` 抓包实证是通配符 `*/*`（不是 application/json）
@@ -165,11 +166,11 @@ export function chatHeaders(headers, auth, opts = {}) {
 }
 
 /**
- * 由账号身份派生一个**稳定**的 `ses_<20 位 [A-Za-z0-9]>`（`X-Session-Affinity`）。
+ * 由账号身份派生一个**稳定**的 `ses_<26 位 [A-Za-z0-9]>`（`X-Session-Affinity`）。
  *
  * # 为什么必须按账号稳定
  *
- * 抓包实证客户端发的是 `x-session-affinity: ses_<20位>`。这是「会话粘性」信号
+ * 抓包实证客户端发的是 `x-session-affinity: ses_<26位>`。这是「会话粘性」信号
  * （同一个人一直在同一个会话里）。如果每请求随机，上游看到的就是「一个人
  * 每次都是新会话」；如果对所有账号用同一个值，又等于「所有人共用一个会话」。
  * 所以：**同一个 uid 恒定，不同 uid 不同**，且不落盘（纯派生，重启也不变）。
@@ -184,7 +185,7 @@ export function sessionAffinity(uid) {
   const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
   let n = BigInt(`0x${digest.toString("hex")}`)
   let out = ""
-  for (let i = 0; i < 20; i += 1) {
+  for (let i = 0; i < 26; i += 1) {
     out += alphabet[Number(n % 62n)]
     n /= 62n
   }

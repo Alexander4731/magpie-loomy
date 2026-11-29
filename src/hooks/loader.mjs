@@ -603,7 +603,7 @@ export function makeLoaderHook(opts = {}) {
         //
         // 客户端的三条形态（缺一条就「不像客户端」）：
         //	① ChatId: chat-<uuid>；MsgId 与 TurnId **同一个值** msg-<uuid>
-        //	② X-Session-Affinity: ses_<20位>，**按 uid 稳定**（不是随机）
+        //	② X-Session-Affinity: ses_<26位>，**按 uid 稳定**（不是随机）
         //	③ Accept: */* 、Accept-Encoding 含 zstd
         const uid = accountUid(auth)
         const existingTurn = String(headers.get("turnid") ?? "").trim()

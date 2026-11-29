@@ -140,7 +140,7 @@ function extractModelFromSse(text) {
 /**
  * 发一次与真实调用同头同体的 chat，读响应 SSE 里的实际服务模型。
  *
- * 头：auth-headers.chatHeaders（Authorization + token + traceparent + loomy-version …）
+ * 头：auth-headers.chatHeaders（Authorization + traceparent + loomy-version …）
  *     + UA / Accept-Encoding（与 loader 一致）。
  * 体：client-body.buildClientBody（完整客户端模板），messages 换成一条探针。
  * 失败（超时 / 非 200 / 读不到 model）一律返回空串，由调用方保留原状态。
