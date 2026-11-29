@@ -2073,10 +2073,53 @@ async function probeOneAccount(ctx, uid, model) {
       },
     })
     if (result.error) return { error: sanitizeError(new Error(result.error), session).slice(0, 200) }
-    mergeProbeIntoCache(ctx, { account: phoneOf(ctx, uid) || String(uid), model: result.model || model, speed: result.speed, at: Date.now() })
-    return { speed: result.speed, out: result.out, flowMs: result.flowMs, ttftMs: result.ttftMs, totalMs: result.totalMs, model: result.model || model }
+    const served = String(result.model || model)
+    // 响应体说这次实际由谁服务：若是 spark-*（不是请求的 DeepSeek-V4.1-Flash），
+    // 说明这个号被上游改了路由 —— **顺带更新 DS4.1 路由判定**，让它在「路由」页
+    // 立刻变成 routed，而不是继续被派 DS4.1 的活。
+    await applyProbeRoute(ctx, uid, model, served)
+    mergeProbeIntoCache(ctx, { account: phoneOf(ctx, uid) || String(uid), model: served, speed: result.speed, at: Date.now() })
+    return { speed: result.speed, out: result.out, flowMs: result.flowMs, ttftMs: result.ttftMs, totalMs: result.totalMs, model: served, basis: result.basis }
   } catch (e) {
     return { error: sanitizeError(e, session).slice(0, 200) }
+  }
+}
+
+/**
+ * 用一次「测速」的响应模型更新 DS4.1 路由判定（**不额外发请求**，白捡的证据）。
+ *
+ * 判据就是响应体里的 `model`：
+ *	served === requested（DeepSeek-V4.1-Flash）  → clean（served-model-match）
+ *	served !== requested（如 spark-x2.6-low）    → routed（served-model-mismatch）
+ *
+ * 这正是 `evaluateReadOnly` 里 ledger-spark / ledger-deepseek 那条判定的同一依据，
+ * 只是这次它来自我们刚刚真实发出的那一次对话，不需要再单独探测、也不扣额外积分。
+ *
+ * @param {any} ctx
+ * @param {string} uid
+ * @param {string} requested 我们请求的模型
+ * @param {string} served 响应体报告的实际模型
+ */
+async function applyProbeRoute(ctx, uid, requested, served) {
+  const req = String(requested ?? "").trim()
+  const got = String(served ?? "").trim()
+  if (!got || !req) return
+  const match = got.toLowerCase() === req.toLowerCase()
+  const entry = {
+    verdict: match ? "clean" : "routed",
+    reason: match ? "served-model-match" : "served-model-mismatch",
+    servedModel: got,
+    requested: req,
+    createdAt: Date.now(),
+    checkedAt: Date.now(),
+  }
+  const mods = await ensureRouteModules(ctx)
+  if (!mods) return
+  try {
+    await mods.writeRouteState(ctx.configDir, uid, entry)
+  } catch (e) {
+    // 落盘失败不影响测速结果，但要留痕
+    ctx.log?.warn?.(`loomy panel: 测速更新路由状态失败（${uid}）: ${String(e?.message ?? e).slice(0, 120)}`)
   }
 }
 

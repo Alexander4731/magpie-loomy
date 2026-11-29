@@ -562,7 +562,7 @@ const JOB_PATH = {
   usage: "/api/usage/refresh",
   tasks: "/api/tasks-refresh-batch",
   invite: "/api/invite-refresh-batch",
-  // 测速：**真打上游**（每个号发一次「写 2K 字小说」），不是读账本
+  // 测速：**真打上游**（每个号发一次「写 1K 字小说」），不是读账本
   speed: "/api/speed/probe",
 }
 const jobTimers = { balance: 0, usage: 0, tasks: 0, invite: 0, speed: 0 }
@@ -1145,7 +1145,7 @@ $("#speed-refresh")?.addEventListener("click", () => busy(async () => {
   const cut = result.truncated === true ? `（已截断，只取了前 ${num(result.rows)} 条）` : ""
   log("速率", `速率已更新：${num(result.rows)} 行 / ${num(result.models)} 个模型 / ${num(result.slow)} 个慢号${cut}`)
 }, "速率"))
-// 「测试速率」：**真的向上游发请求**（每号一段「写 2K 字小说」），量出 tok/s 写进速率列。
+// 「测试速率」：**真的向上游发请求**（每号一段「写 1K 字小说」），量出 tok/s 写进速率列。
 // ⚠ 与上面的「刷新速率」是**两条不同的路**，不要合并：
 //    刷新 = 读 magpie 账本（零上游）；测试 = 现在发一次真请求（扣积分、可能触发风控）。
 // ⚠ 已测过的号默认跳过（服务端按速率缓存里的 source=probe 判定），

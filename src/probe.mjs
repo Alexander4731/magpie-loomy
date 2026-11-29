@@ -33,16 +33,16 @@
 // 优先用上游给的数字；没给就按块数累加 `content` 的字符数折成 token（保守 ÷2）。
 // **不能把 `reasoning_content` 也算进去**：推理 token 不计费口径不同，会把速率吹高。
 
-/** 测试用的提示词：用户拍板的流程 —— 生成 2K 字的小说。 */
+/** 测试用的提示词：用户拍板的流程 —— 生成 1K 字的小说。 */
 export const PROBE_PROMPT = [
-  "请写一篇完整的短篇小说，正文不少于 2000 个汉字。",
+  "请写一篇完整的短篇小说，正文不少于 1000 个汉字。",
   "要求：有明确的人物、场景与转折；段落自然；不要标题以外的说明文字，直接开始正文。",
 ].join("\n")
 
 /** 目标字数（只写进 prompt，不校验输出——上游可能多写或略少）。 */
-export const PROBE_TARGET_CHARS = 2000
+export const PROBE_TARGET_CHARS = 1000
 
-/** 单次测试的超时（毫秒）。2K 字的小说在慢号上可能要 3 分钟。 */
+/** 单次测试的超时（毫秒）。1K 字的小说在慢号上也可能要一两分钟。 */
 export const PROBE_TIMEOUT_MS = 180_000
 
 /**
@@ -201,54 +201,76 @@ export async function probeSpeed(opts) {
       ? JSON.stringify(opts.buildBody(messages, model))
       : JSON.stringify({ model, stream: true, stream_options: { include_usage: true }, max_tokens: 4096, messages })
 
-  const t0 = now()
-  const signal = AbortSignal.timeout(Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : PROBE_TIMEOUT_MS)
-  /** @type {Response} */
-  let resp
-  try {
-    resp = await opts.send(body, signal)
-  } catch (e) {
-    return { speed: 0, out: 0, flowMs: 0, ttftMs: 0, totalMs: now() - t0, model: "", error: String(e?.message ?? e).slice(0, 200) }
-  }
-  if (!resp?.ok) {
-    const brief = typeof resp?.text === "function" ? (await resp.text().catch(() => "")) : ""
-    return {
-      speed: 0, out: 0, flowMs: 0, ttftMs: 0, totalMs: now() - t0, model: "",
-      error: `HTTP ${resp?.status ?? "?"} ${String(brief).replace(/\s+/g, " ").trim().slice(0, 160)}`.trim(),
-    }
-  }
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : PROBE_TIMEOUT_MS
+  // 502 重试：上游抖动时 502 很常见，重试 5 次（用户拍板）。只在 502 上重试，
+  // 其它状态码（401/402/406…）重试也没用，直接如实返回。
+  const retries = Number.isFinite(opts.retriesOn502) ? Math.max(0, Number(opts.retriesOn502)) : 5
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-  // 逐块读，自己掐两个点：t1=第一段**正文**到达，t2=读完。
-  // 但上游可能一次把整段吐完（非流式 / 被缓冲），那样 t1≈t2 —— 交给 measureSse 用总耗时兜底。
-  let t1 = null
-  let reads = 0
-  const parts = []
-  try {
-    const reader = resp.body?.getReader?.()
-    if (reader) {
-      const decoder = new TextDecoder()
-      for (;;) {
-        const { value, done } = await reader.read()
-        if (done) break
-        const piece = decoder.decode(value, { stream: true })
-        if (!piece) continue
-        reads += 1
-        // content 或 reasoning_content 任一先到都算「开始出字」
-        if (t1 === null && /"(content|reasoning_content)"\s*:\s*"[^"]/.test(piece)) t1 = now()
-        parts.push(piece)
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const t0 = now()
+    const signal = AbortSignal.timeout(timeoutMs)
+    /** @type {Response} */
+    let resp
+    try {
+      resp = await opts.send(body, signal)
+    } catch (e) {
+      if (attempt < retries) { await sleep(600 * (attempt + 1)); continue }
+      return { speed: 0, out: 0, flowMs: 0, ttftMs: 0, totalMs: now() - t0, model: "", error: String(e?.message ?? e).slice(0, 200) }
+    }
+    // 502：上游临时故障，重试（第 6 次仍 502 才如实报错）
+    if (resp?.status === 502) {
+      if (attempt < retries) { await sleep(600 * (attempt + 1)); continue }
+      const brief = typeof resp?.text === "function" ? (await resp.text().catch(() => "")) : ""
+      return {
+        speed: 0, out: 0, flowMs: 0, ttftMs: 0, totalMs: now() - t0, model: "",
+        error: `HTTP 502（已重试 ${retries} 次）${String(brief).replace(/\s+/g, " ").trim().slice(0, 120)}`.trim(),
       }
-      parts.push(decoder.decode())
-    } else {
-      reads = 1
-      parts.push(await resp.text())
-      t1 = now()
     }
-  } catch (e) {
-    return {
-      speed: 0, out: 0, flowMs: 0, ttftMs: 0, totalMs: now() - t0, model: "",
-      error: `读流中断：${String(e?.message ?? e).slice(0, 160)}`,
+    if (!resp?.ok) {
+      const brief = typeof resp?.text === "function" ? (await resp.text().catch(() => "")) : ""
+      return {
+        speed: 0, out: 0, flowMs: 0, ttftMs: 0, totalMs: now() - t0, model: "",
+        error: `HTTP ${resp?.status ?? "?"} ${String(brief).replace(/\s+/g, " ").trim().slice(0, 160)}`.trim(),
+      }
     }
+
+    // 逐块读，自己掐两个点：t1=第一段**正文**到达，t2=读完。
+    // 但上游可能一次把整段吐完（非流式 / 被缓冲），那样 t1≈t2 —— 交给 measureSse 用总耗时兜底。
+    let t1 = null
+    let reads = 0
+    const parts = []
+    try {
+      const reader = resp.body?.getReader?.()
+      if (reader) {
+        const decoder = new TextDecoder()
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (done) break
+          const piece = decoder.decode(value, { stream: true })
+          if (!piece) continue
+          reads += 1
+          // content 或 reasoning_content 任一先到都算「开始出字」
+          if (t1 === null && /"(content|reasoning_content)"\s*:\s*"[^"]/.test(piece)) t1 = now()
+          parts.push(piece)
+        }
+        parts.push(decoder.decode())
+      } else {
+        reads = 1
+        parts.push(await resp.text())
+        t1 = now()
+      }
+    } catch (e) {
+      // 读流中断：也重试（半截响应没有意义）
+      if (attempt < retries) { await sleep(600 * (attempt + 1)); continue }
+      return {
+        speed: 0, out: 0, flowMs: 0, ttftMs: 0, totalMs: now() - t0, model: "",
+        error: `读流中断：${String(e?.message ?? e).slice(0, 160)}`,
+      }
+    }
+    const t2 = now()
+    return measureSse(parts.join(""), { t0, t1, t2, reads })
   }
-  const t2 = now()
-  return measureSse(parts.join(""), { t0, t1, t2, reads })
+  // 理论到不了这里（循环内必 return），留一个安全兜底
+  return { speed: 0, out: 0, flowMs: 0, ttftMs: 0, totalMs: 0, model: "", error: "未取得响应" }
 }

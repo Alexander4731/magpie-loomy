@@ -86,8 +86,8 @@ test("probeSpeed：发一次请求，读完流，量出 speed（注入 send，�
   assert.equal(r.out, 300)
   assert.ok(r.speed > 0)
   assert.equal(r.model, "DeepSeek-V4.1-Flash")
-  assert.ok(sentBody.includes("2000"))
-  assert.ok(PROBE_PROMPT.includes("2000"))
+  assert.ok(sentBody.includes("1000"))
+  assert.ok(PROBE_PROMPT.includes("1000"))
 })
 
 test("probeSpeed：用 buildBody 时按真实客户端 body 发（能带 stream/usage）", async () => {
@@ -112,3 +112,27 @@ test("probeSpeed：上游 !ok ⇒ 返回带 HTTP 码的 error，不抛", async (
   assert.equal(r.speed, 0)
   assert.match(r.error, /HTTP 500/)
 })
+
+test("probeSpeed：502 先失败后重试成功（默认重试 5 次）", async () => {
+  let n = 0
+  const send = async () => {
+    n += 1
+    if (n <= 2) return new Response("bad gateway", { status: 502 })
+    return new Response("data: " + JSON.stringify({ choices: [{ delta: { content: "x" } }], usage: { completion_tokens: 20 } }) + "\n\ndata: [DONE]\n", { status: 200 })
+  }
+  let t = 0
+  const now = () => { t += 200; return t }
+  const r = await probeSpeed({ send, model: "m", now })
+  assert.equal(r.error, undefined)
+  assert.equal(n, 3)                 // 2 次 502 + 第 3 次成功
+  assert.ok(r.speed > 0)
+})
+
+test("probeSpeed：一直 502 ⇒ 重试 5 次后如实报错", async () => {
+  let n = 0
+  const send = async () => { n += 1; return new Response("bad gateway", { status: 502 }) }
+  const r = await probeSpeed({ send, model: "m", retriesOn502: 5 })
+  assert.equal(n, 6)                 // 首次 + 5 次重试
+  assert.match(r.error, /HTTP 502（已重试 5 次）/)
+})
+
