@@ -678,7 +678,7 @@ test("批量部分失败和 ok:false 携带 results 仍显示失败状态", asyn
 // ⚠ T-49 P2：保存设置必须**回读服务端**。POST 成功只说明服务端收下了，
 // 不代表已落盘；回读不一致就要明确报错，并用服务端值覆盖界面（不留假象）。
 test("设置保存后回读服务端；回读不一致时报失败并以服务端值为准", async () => {
-  const server = { accountConcurrency: 20, bindConcurrency: 20, routeConcurrency: 2, batchConcurrency: 2, balanceConcurrency: 2, tasksConcurrency: 2, inviteConcurrency: 2, gapMs: 300, autoApply: true, magpiePath: "", batchSkipChecked: true, ledgerReads: 3, focusRefresh: false }
+  const server = { accountConcurrency: 20, bindConcurrency: 20, routeConcurrency: 2, batchConcurrency: 2, balanceConcurrency: 2, tasksConcurrency: 2, inviteConcurrency: 2, gapMs: 300, autoApply: true, magpiePath: "", batchSkipChecked: true, ledgerReads: 3, focusRefresh: false, speedConcurrency: 20, gatewayKey: "" }
   const f = await fixture((c) => c.path === "/api/settings" ? response(c.body ? { ok: true, settings: server } : { ok: true, settings: server, defaults: server }) : undefined)
   await f.input("#setting-tasks-concurrency", "20")
   await f.get("#setting-tasks-concurrency").emit("change")

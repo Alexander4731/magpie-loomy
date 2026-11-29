@@ -58,6 +58,8 @@ async function fixture(t) {
 const PANEL_KEYS = [
   "routeConcurrency", "batchConcurrency", "balanceConcurrency", "tasksConcurrency", "inviteConcurrency",
   "gapMs", "autoApply", "magpiePath", "batchSkipChecked", "ledgerReads", "focusRefresh", "speedSkip",
+  // 「测试速率」的并发（真的向上游发请求，默认 20）与读网关接口用的 key
+  "speedConcurrency", "gatewayKey",
 ]
 
 /**
@@ -76,6 +78,7 @@ const FIELDS = [
   { id: "#setting-ledger-reads", key: "ledgerReads", file: "panel", value: 5 },
   { id: "#setting-focus-refresh", key: "focusRefresh", file: "panel", value: true },
   { id: "#setting-speed-skip", key: "speedSkip", file: "panel", value: false },
+  { id: "#setting-speed-concurrency", key: "speedConcurrency", file: "panel", value: 7 },
   { id: "#setting-account-concurrency", key: "accountConcurrency", file: "state", value: 33 },
   { id: "#bind-conc", key: "bindConcurrency", file: "state", value: 44 },
 ]

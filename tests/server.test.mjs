@@ -34,6 +34,10 @@ const EXPECTED_SETTINGS = Object.freeze({
   focusRefresh: false,
   // T-62：按速率跳过慢号，**默认开**（与供应商页的 `speedskip` 同口径）
   speedSkip: true,
+  // 面板「测试速率」的并发：默认 20（真发请求，用户拍板）
+  speedConcurrency: 20,
+  // 读网关接口的 key：空 = 用 settings.json 的 lanKey，再没有就匿名
+  gatewayKey: "",
 })
 
 /** 只有 legacy 两项变了（并发两键的合并测试里用）。 */

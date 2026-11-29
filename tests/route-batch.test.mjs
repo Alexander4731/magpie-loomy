@@ -304,6 +304,10 @@ test("设置：默认值、非法值不写盘、合法值落盘", async (t) => {
     focusRefresh: false,
     // T-62：按速率跳过慢号，默认开
     speedSkip: true,
+    // 面板「测试速率」的并发：**默认 20**（用户拍板），它真打上游，所以有自己一条
+    speedConcurrency: 20,
+    // 读 magpie 网关接口用的 key（空 = 走网关自己的 lanKey / 匿名）
+    gatewayKey: "",
   })
   assert.equal((await f.call("POST", "/api/settings", { batchConcurrency: 0 })).status, 400)
   // 新键同样要挡住非法值（第 17/18 轮新增：每类并发、gapMs、autoApply、magpiePath）

@@ -21,7 +21,7 @@ const state = { accounts: [], tasks: new Map(), invites: new Map(), route: new M
   // 一次批量检测的状态机：idle → running → (finished | stopped)
   batch: { jobId: "", running: false, finished: false, total: 0, done: 0, okCount: 0, failCount: 0, skipped: new Set(), failed: [], stopped: "" },
   // 三个刷新任务（余额 / 任务 / 邀请）：共用服务端并发槽
-  jobs: { balance: null, usage: null, tasks: null, invite: null },
+  jobs: { balance: null, usage: null, tasks: null, invite: null, speed: null },
   // 余额缓存的时间戳（服务端 updatedAt）
   cacheAt: 0,
   // 路由状态的时间戳（服务端 /api/route-state 的 fetchedAt）
@@ -555,15 +555,17 @@ async function applyJudgement() {
 //      `查询余额(选中)` / `查询任务(选中)` / `刷新邀请码` / `刷新路由状态`，
 //    外加单行 `查余额` / `检测`。
 const JOB_POLL_MS = 2000
-const JOB_LABEL = { balance: "余额", usage: "额度", tasks: "任务", invite: "邀请" }
+const JOB_LABEL = { balance: "余额", usage: "额度", tasks: "任务", invite: "邀请", speed: "测速" }
 const JOB_PATH = {
   balance: "/api/accounts-refresh-batch",
   // 额度：`auth.usage` 唯一的**写入口**（T-54）。不点这里，卡片永远只显示上次读数。
   usage: "/api/usage/refresh",
   tasks: "/api/tasks-refresh-batch",
   invite: "/api/invite-refresh-batch",
+  // 测速：**真打上游**（每个号发一次「写 2K 字小说」），不是读账本
+  speed: "/api/speed/probe",
 }
-const jobTimers = { balance: 0, usage: 0, tasks: 0, invite: 0 }
+const jobTimers = { balance: 0, usage: 0, tasks: 0, invite: 0, speed: 0 }
 
 function jobRunning() {
   return Object.values(state.jobs).some((job) => job?.running)
@@ -603,11 +605,16 @@ function scheduleJobPoll(kind, delay = JOB_POLL_MS) {
   jobTimers[kind] = setTimeout(() => { void pollJob(kind) }, delay)
 }
 
-/** 启动一个刷新任务（`uids` 省略 = 全部账号）。 */
-async function startJob(kind, uids) {
-  const started = await api(JOB_PATH[kind], uids && uids.length ? { uids } : {})
-  state.jobs[kind] = { jobId: started.jobId, running: true, done: 0, total: started.total, okCount: 0, failCount: 0, stopped: "" } logged: new Set(),
-  log(JOB_LABEL[kind], `开始刷新 ${started.total} 个账号（服务端限速：并发 2 + 每次 300ms）`)
+/** 启动一个刷新任务（`uids` 省略 = 全部账号；`extra` 透传给服务端，如测速的 retest）。 */
+async function startJob(kind, uids, extra) {
+  const payload = { ...(uids && uids.length ? { uids } : {}), ...(extra ?? {}) }
+  const started = await api(JOB_PATH[kind], payload)
+  state.jobs[kind] = { jobId: started.jobId, running: true, done: 0, total: started.total, okCount: 0, failCount: 0, stopped: "", logged: new Set() }
+  // 并发由**服务端那条设置**决定（测速默认 20、其余默认 2），日志必须写真实值：
+  // 之前硬编码「并发 2」，用户把并发调到 20 之后这句就是错的。
+  const conc = Number(started.concurrency) || 0
+  const limiter = conc > 0 ? `并发 ${conc} + 每次 300ms` : "服务端限速"
+  log(JOB_LABEL[kind], `开始 ${started.total} 个账号（${limiter}）`)
   render()
   void pollJob(kind)
   return started
@@ -629,6 +636,7 @@ async function pollJob(kind) {
       try {
         if (kind === "balance" || kind === "usage") await balances()
         else if (kind === "tasks") await tasks()
+        else if (kind === "speed") await speeds()
         else await invites()
       } catch {}
       render()
@@ -656,7 +664,10 @@ async function pollJob(kind) {
     if (state.jobs[kind].logged.has(uid)) continue
     state.jobs[kind].logged.add(uid)
     const who = state.accounts.find((r) => r.uid === uid)?.phone || uid
-    if (result.error || result.ok === false) {
+    // 测速的结果是数字，必须把数写进日志：只说「✓ 成功了」等于没测
+    if (kind === "speed" && !result.error && Number(result.speed) > 0) {
+      log(JOB_LABEL[kind], `✓ ${who}：${num(result.speed)} tok/s（out ${num(result.out)} / ${(Number(result.flowMs) / 1000).toFixed(1)}s，首字 ${(Number(result.ttftMs) / 1000).toFixed(1)}s，模型 ${result.model || "?"}）`)
+    } else if (result.error || result.ok === false) {
       log(JOB_LABEL[kind], `✗ ${who}：${result.error || result.message || "失败"}`)
     } else if (result.message) {
       log(JOB_LABEL[kind], `✓ ${who}：${result.message}`)
@@ -678,6 +689,7 @@ async function pollJob(kind) {
     // 额度与余额是同一次上游读数（服务端一起写两份缓存），刷新后都读回面板
     if (kind === "balance" || kind === "usage") await balances()
     else if (kind === "tasks") await tasks(undefined, { strict: failed > 0 })
+    else if (kind === "speed") await speeds()
     else await invites(undefined, { strict: failed > 0 })
   } catch (e) {
     log(JOB_LABEL[kind], `失败：${e.message}`)
@@ -791,19 +803,25 @@ function speedEntryOf(a) {
  */
 function speedMarkup(a) {
   const entry = speedEntryOf(a)
-  if (!entry || entry.verdict === "unknown" || entry.lastSpeed == null || !Number.isFinite(Number(entry.lastSpeed))) {
-    return '<span class="muted" title="没有可用的速率记录（缓存为空 / 记录超过 3 天 / 这个模型还没有中位数）">—</span>'
+  // 面板「测试速率」写进来的行是 `verdict: unknown`（一次测速不构成 slow/normal 判定，
+  // 判定要中位数），但它**确实有一个实测速率**。所以这里先看有没有数，再看 verdict。
+  const hasSpeed = entry && entry.lastSpeed != null && Number.isFinite(Number(entry.lastSpeed)) && Number(entry.lastSpeed) > 0
+  if (!hasSpeed) {
+    return '<span class="muted" title="没有可用的速率记录：还没测过（不会自动去测，点「测试速率」或「刷新速率」）">—</span>'
   }
   const rate = `${Number(entry.lastSpeed).toFixed(1)} tok/s`
   const mid = Number(state.speed.b?.[entry.model])
   const detail = [
     `模型 ${entry.model}`,
+    entry.source === "probe" ? "来源 面板测速（真发过一次请求）" : "来源 magpie 账本",
     `最近一次 ${clock(entry.lastAt) || "—"}`,
     `样本 ${num(entry.calls)} 次`,
     Number.isFinite(mid) ? `该模型中位数 ${mid.toFixed(1)} tok/s` : "",
     entry.verdict === "slow" ? "低于中位数×0.7 ⇒ 有别的号能接时这个号不报该模型" : "",
   ].filter(Boolean).join(" · ")
   if (entry.verdict === "slow") return `<span class="error" title="${esc(detail)}">${esc(rate)} ⚠️已跳过</span>`
+  // 测过但还没形成判定（verdict=unknown）：速率照常显示，加个标记区分「实测」与「判定过」
+  if (entry.verdict !== "normal") return `<span class="muted" title="${esc(detail)}">${esc(rate)} · 已测</span>`
   return `<span title="${esc(detail)}">${esc(rate)}</span>`
 }
 
@@ -847,7 +865,7 @@ function render() {
   $$("[data-route-check]").forEach((b) => { b.disabled = state.busy || state.batch.running })
   // 刷新任务进行中：刷新入口一律禁用（避免重复触发、重复扣积分）
   const running = state.batch.running || jobRunning()
-  $$("#account-balance, #account-tasks, #invite-refresh, #usage-refresh, #speed-refresh").forEach((b) => { b.disabled = state.busy || running })
+  $$("#account-balance, #account-tasks, #invite-refresh, #usage-refresh, #speed-refresh, #speed-probe").forEach((b) => { b.disabled = state.busy || running })
   // 「重新检测不健康账号」一次会真打 200+ 次模型请求：跑到一半再点一次 =
   // 同一批号被并发检测两遍，白扣积分还可能被上游限流。所以只要批量在跑就禁用。
   const recheck = $("#route-recheck-unhealthy")
@@ -1126,6 +1144,21 @@ $("#speed-refresh")?.addEventListener("click", () => busy(async () => {
   const cut = result.truncated === true ? `（已截断，只取了前 ${num(result.rows)} 条）` : ""
   log("速率", `速率已更新：${num(result.rows)} 行 / ${num(result.models)} 个模型 / ${num(result.slow)} 个慢号${cut}`)
 }, "速率"))
+// 「测试速率」：**真的向上游发请求**（每号一段「写 2K 字小说」），量出 tok/s 写进速率列。
+// ⚠ 与上面的「刷新速率」是**两条不同的路**，不要合并：
+//    刷新 = 读 magpie 账本（零上游）；测试 = 现在发一次真请求（扣积分、可能触发风控）。
+// ⚠ 已测过的号默认跳过（服务端按速率缓存里的 source=probe 判定），
+//    要重测就把「重新测试」传过去；并发取设置里的「测速并发」，默认 20。
+$("#speed-probe")?.addEventListener("click", () => busy(async () => {
+  const scope = state.selected.size ? [...state.selected] : null
+  const started = await startJob("speed", scope, { retest: state.probeRetest === true })
+  if (!started.jobId) {
+    log("测速", started.skipped || "没有需要测速的账号")
+    return
+  }
+  log("测速", `已开始：${num(started.total)} 个号并发 ${num(started.concurrency)}，模型 ${started.model || "默认"}（真打上游，会计积分）`)
+}, "测速"))
+
 $("#logs-clear").addEventListener("click", () => { logEntries.length = 0; renderLogs() })
 $("#logs-copy").addEventListener("click", async () => {
   if (!logEntries.length) return toast("暂无日志可复制")
@@ -1485,10 +1518,14 @@ function syncSettingsFields() {
   if (autoApply) autoApply.checked = state.panel.autoApply === true
   const magpiePath = $("#setting-magpie-path")
   if (magpiePath) magpiePath.value = String(state.panel.magpiePath ?? "")
+  const gatewayKey = $("#setting-gateway-key")
+  if (gatewayKey) gatewayKey.value = String(state.panel.gatewayKey ?? "")
   const focusRefresh = $("#setting-focus-refresh")
   if (focusRefresh) focusRefresh.checked = state.panel.focusRefresh === true
   const speedSkip = $("#setting-speed-skip")
   if (speedSkip) speedSkip.checked = state.panel.speedSkip !== false
+  const speedConc = $("#setting-speed-concurrency")
+  if (speedConc) speedConc.value = String(Number(state.panel.speedConcurrency) || 20)
 }
 
 /** 把服务端返回的设置并进 `state.panel`（loadSettings / saveSetting 共用口径）。 */
@@ -1502,9 +1539,13 @@ function mergePanelSettings(settings) {
     balanceConcurrency: Number(settings.balanceConcurrency) || state.panel.balanceConcurrency,
     tasksConcurrency: Number(settings.tasksConcurrency) || state.panel.tasksConcurrency,
     inviteConcurrency: Number(settings.inviteConcurrency) || state.panel.inviteConcurrency,
+    // 测速并发：真的向上游发请求，默认 20（用户拍板）
+    speedConcurrency: Number(settings.speedConcurrency) || state.panel.speedConcurrency,
     gapMs: Number.isInteger(gap) && gap >= 0 ? gap : state.panel.gapMs,
     autoApply: settings.autoApply === undefined ? state.panel.autoApply : settings.autoApply === true,
     magpiePath: settings.magpiePath === undefined ? state.panel.magpiePath : String(settings.magpiePath),
+    // 读网关 usage/requests 用的 key（空 = 回落到 settings.json 的 lanKey）
+    gatewayKey: settings.gatewayKey === undefined ? state.panel.gatewayKey : String(settings.gatewayKey),
     batchSkipChecked: settings.batchSkipChecked === undefined ? state.panel.batchSkipChecked : settings.batchSkipChecked === true,
     ledgerReads: Number(settings.ledgerReads) || state.panel.ledgerReads,
     accountConcurrency: Number(settings.accountConcurrency) || state.panel.accountConcurrency,
@@ -1560,6 +1601,7 @@ function numberSetting(selector, min, max, key) {
   })
 }
 
+numberSetting("#setting-speed-concurrency", 1, 100, "speedConcurrency")
 numberSetting("#setting-batch-concurrency", 1, undefined, "batchConcurrency")
 numberSetting("#setting-balance-concurrency", 1, undefined, "balanceConcurrency")
 numberSetting("#setting-tasks-concurrency", 1, undefined, "tasksConcurrency")
@@ -1572,6 +1614,7 @@ $("#setting-focus-refresh")?.addEventListener("change", (e) => { void saveSettin
 $("#setting-speed-skip")?.addEventListener("change", (e) => { void saveSetting({ speedSkip: e.target.checked === true }) })
 $("#setting-auto-apply")?.addEventListener("change", (e) => { void saveSetting({ autoApply: e.target.checked === true }) })
 $("#setting-magpie-path")?.addEventListener("change", (e) => { void saveSetting({ magpiePath: String(e.target.value ?? "").trim() }) })
+$("#setting-gateway-key")?.addEventListener("change", (e) => { void saveSetting({ gatewayKey: String(e.target.value ?? "").trim() }) })
 // 「只看被限制」：纯前端筛选，不发请求
 // 批量检测入口
 $("#route-check-selected")?.addEventListener("click", () => { void checkBatchSelected() })

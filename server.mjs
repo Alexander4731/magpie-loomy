@@ -37,7 +37,10 @@ import { spawn } from "node:child_process"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { PROVIDER, DEFAULT_BASE_URL } from "./src/constants.mjs"
+import { PROVIDER, DEFAULT_BASE_URL, CHAT_PATH, CLIENT_USER_AGENT } from "./src/constants.mjs"
+import { DS41_MODEL_ID } from "./src/route.mjs"
+import { chatHeaders } from "./src/auth-headers.mjs"
+
 import { shortUID, deriveUID } from "./src/credential.mjs"
 import {
   PointsError,
@@ -57,6 +60,7 @@ import { USAGE_CACHE_FILE, usageCacheEntry } from "./src/quota-cache.mjs"
 import { makeRateGate, RATE_GATE_CAPACITY, RATE_GATE_REFILL_MS } from "./src/rate-gate.mjs"
 import { buildSpeedTable } from "./src/speed.mjs"
 import { readSpeedCache, writeSpeedCache } from "./src/speed-cache.mjs"
+import { probeSpeed, PROBE_TIMEOUT_MS } from "./src/probe.mjs"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -327,6 +331,8 @@ async function handle(req, res, ctx) {
   // 速率分档（T-62）：refresh 是**唯一**打 magpie 的地方；GET 只读缓存、零请求
   if (path === "/api/speed" && req.method === "GET") return sendJson(res, 200, speedState(ctx))
   if (path === "/api/speed/refresh" && req.method === "POST") return speedRefresh(req, res, ctx)
+  if (path === "/api/speed/probe" && req.method === "POST") return speedProbe(req, res, ctx)
+  if (path === "/api/speed/probe" && req.method === "GET") return readRefreshJob(res, ctx, url.searchParams, "speed")
 
   sendJson(res, 404, { error: "not found" })
 }
@@ -1777,6 +1783,35 @@ export function gatewayAddr(configDir) {
 }
 
 /**
+ * 取读网关接口要用的 key。
+ *
+ * 顺序：面板设置 `gatewayKey` → `<configDir>/settings.json` 的 `lanKey`。
+ *
+ * 为什么要回落到 lanKey：magpie 起本机网关时**自己**会生成 lanKey 并写进
+ * settings.json（`sk-magpie-key-…`），那就是这个网关认的 key。用户没在面板
+ * 单独填时，用它是唯一「零配置就能读 usage」的路。只有 lanKey 被标记成
+ * revoked 时才必须换成别的（那种情况面板设置里的 gatewayKey 优先）。
+ *
+ * 都不存在 → 空串（调用方匿名发；老版本 magpie 不校验时仍可用）。
+ *
+ * @param {string} [configDir]
+ * @returns {string}
+ */
+function gatewayAuthKey(configDir) {
+  const fromPanel = String(readPanelSettings(configDir).data?.gatewayKey ?? "").trim()
+  if (fromPanel) return fromPanel
+  const dir = String(configDir ?? "").trim()
+  if (!dir) return ""
+  try {
+    /** @type {any} */
+    const parsed = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"))
+    return String(parsed?.lanKey ?? "").trim()
+  } catch {
+    return ""
+  }
+}
+
+/**
  * 把 `gateway.json` 的 `addr` 归一成能直接连的基址。
  *
  *	"[::]:3425"       → http://127.0.0.1:3425   （IPv6 通配地址不能当 host 用）
@@ -1833,6 +1868,9 @@ function speedState(ctx) {
       calls: e.calls,
       verdict: e.verdict,
       lastAt: e.lastAt,
+      // 「测过没有」：面板用它跳过已测的号，也用它在速率列区分「测速」与「账本」
+      source: e.source,
+      testedAt: e.testedAt,
     })),
   }
 }
@@ -1904,6 +1942,11 @@ async function speedRefresh(req, res, ctx) {
  */
 async function fetchSpeedRows(ctx) {
   const base = gatewayBaseUrl(gatewayAddr(ctx.configDir))
+  // magpie 的网关接口要鉴权（2026-11 起默认 401）：必须带一个 enabled 的 gateway key。
+  // 解析顺序：面板设置里的 gatewayKey → settings.json 的 lanKey（本机网关自带的 key）。
+  // 两个都没有才匿名发（老版本 magpie 不校验时仍可用）。
+  const key = gatewayAuthKey(ctx.configDir)
+  const authHeaders = key ? { Accept: "application/json", Authorization: `Bearer ${key}` } : { Accept: "application/json" }
   /** @type {any[]} */
   const rows = []
   let total = 0
@@ -1912,10 +1955,14 @@ async function fetchSpeedRows(ctx) {
     const url = `${base}${SPEED_USAGE_PATH}?period=7d&rows=${SPEED_PAGE_ROWS}&provider=${PROVIDER}&offset=${offset}`
     const resp = await ctx.fetchImpl(url, {
       method: "GET",
-      headers: { Accept: "application/json" },
+      headers: authHeaders,
       signal: AbortSignal.timeout(SPEED_TIMEOUT_MS),
     })
-    if (!resp?.ok) throw new Error(`HTTP ${resp?.status ?? "?"}`)
+    if (!resp?.ok) {
+      // 401 单独给一句人话：这是「key 没配 / 已失效」，不是网关挂了
+      if (resp?.status === 401) throw new Error("HTTP 401（magpie 网关要求 gateway key：在 magpie 建一个 key，填到面板「设置 › 网关 key」或 settings.json 的 lanKey）")
+      throw new Error(`HTTP ${resp?.status ?? "?"}`)
+    }
     /** @type {any} */
     const parsed = await resp.json()
     const batch = Array.isArray(parsed?.rows) ? parsed.rows : []
@@ -1929,7 +1976,156 @@ async function fetchSpeedRows(ctx) {
 }
 
 /**
- * `POST /api/accounts-refresh {uid}` → **也走刷新任务**（1 个 uid 的 job）。
+ * `POST /api/speed/probe` → 起一个**并发**任务，逐个号真的发一次「写 2K 字小说」，
+ * 量出 tok/s，写进 `loomy-speed-cache.json`，**测试过的跳过**。
+ *
+ * # 与 `/api/speed/refresh` 的分工（必须分清，否则会误以为二者可互换）
+ *
+ *	refresh  回头算：读 magpie 的 usage/requests，**零上游**
+ *	probe    现在就量：真的发一次对话，**打上游、扣积分**
+ *
+ * # 为什么并发而不是串行
+ *
+ * 「测试速率」的用途是给**一批号**定性。串行测 300 个号要按小时算，并发 20 是用户
+ * 拍板的默认值（设置里可改，1..100）。真实请求本来就有 `gapMs` 与全局并发槽兜着，
+ * 再叠一个自己的数量上限即可。
+ *
+ * # 「测试过的跳过」
+ *
+ * 已经被测试过的号（速率缓存里有 `lastSpeed` 且最近一次是 probe 写的）不再发请求 ——
+ * 重复测同一个号既浪费积分也抬高风控。要重测得先清缓存（`/api/speed/reset`）。
+ *
+ * @param {import("node:http").IncomingMessage} req
+ * @param {import("node:http").ServerResponse} res
+ * @param {any} ctx
+ */
+async function speedProbe(req, res, ctx) {
+  /** @type {any} */
+  let input = {}
+  try {
+    input = JSON.parse((await readBody(req, 65536)) || "{}")
+  } catch {
+    return sendJson(res, 400, { ok: false, error: "参数不是合法 JSON" })
+  }
+  if (!ctx.configDir) return sendJson(res, 503, { ok: false, error: "未设置 configDir，无法保存速率缓存" })
+
+  const settings = readPanelSettings(ctx.configDir).data
+  const concurrency = concurrencyFor("speed", settings)
+  const model = String(input?.model ?? "").trim() || DS41_MODEL_ID
+  const retest = input?.retest === true
+
+  // 选号：显式 uids 优先；否则所有「可用」号（与批量检测同口径）。
+  /** @type {string[]} */
+  let uids
+  if (Array.isArray(input?.uids) && input.uids.length > 0) {
+    uids = [...new Set(input.uids.map((v) => String(v ?? "").trim()).filter(Boolean))]
+  } else {
+    uids = (await usableAccounts(ctx)).map((a) => String(a.uid))
+  }
+  // 测试过的跳过：速率缓存里已有 lastSpeed 的号不再测（除非 retest）。
+  if (!retest) {
+    const table = readSpeedCache(ctx.configDir)
+    const tested = new Set(Object.values(table?.accounts ?? {}).map((e) => String(e?.account ?? "")))
+    uids = uids.filter((uid) => !tested.has(phoneOf(ctx, uid)))
+  }
+  if (uids.length === 0) {
+    return sendJson(res, 200, { ok: true, jobId: "", total: 0, concurrency, skipped: "全部号都已测试过（要重测请勾选「重新测试」）" })
+  }
+
+  const job = startRefreshJob(ctx, "speed", uids, concurrency, (uid) => probeOneAccount(ctx, uid, model))
+  return sendJson(res, 200, { ok: true, jobId: job.jobId, total: uids.length, concurrency, model })
+}
+
+/**
+ * 测一个号的速率，并把结果并进速率缓存。
+ *
+ * 失败也留痕（`results[uid].error`），但不写进速率表 —— 没测出来不等于慢。
+ *
+ * @param {any} ctx
+ * @param {string} uid
+ * @param {string} model
+ */
+async function probeOneAccount(ctx, uid, model) {
+  /** @type {string} */
+  let session = ""
+  try {
+    const account = readMagpieAuth(ctx.configDir).find((a) => String(a.uid) === String(uid))
+    if (!account) throw new Error("找不到这个账号的 session")
+    session = account.session
+    const result = await probeSpeed({
+      model,
+      timeoutMs: PROBE_TIMEOUT_MS,
+      send: (body, signal) => {
+        const headers = new Headers()
+        headers.set("User-Agent", CLIENT_USER_AGENT)
+        headers.set("Content-Type", "application/json")
+        headers.set("Accept", "text/event-stream")
+        chatHeaders(headers, { session })
+        return ctx.fetchImpl(String(ctx.baseUrl).replace(/\/+$/, "") + CHAT_PATH, {
+          method: "POST",
+          headers,
+          body,
+          signal,
+        })
+      },
+    })
+    if (result.error) return { error: sanitizeError(new Error(result.error), session).slice(0, 200) }
+    mergeProbeIntoCache(ctx, { account: phoneOf(ctx, uid) || String(uid), model: result.model || model, speed: result.speed, at: Date.now() })
+    return { speed: result.speed, out: result.out, flowMs: result.flowMs, ttftMs: result.ttftMs, totalMs: result.totalMs, model: result.model || model }
+  } catch (e) {
+    return { error: sanitizeError(e, session).slice(0, 200) }
+  }
+}
+
+/**
+ * 把一次 probe 的结果写进速率表：**只改这一个号这一条**，其余原样保留。
+ *
+ * `lastSpeed` 的口径与 `src/speed.mjs` 相同（out / flow_ms），所以 probe 写的数与
+ * refresh 算的数在同一张表里可比。`lastAt` 用 probe 自己的时间戳。
+ *
+ * @param {any} ctx
+ * @param {{account: string, model: string, speed: number, at: number}} row
+ */
+function mergeProbeIntoCache(ctx, row) {
+  const current = readSpeedCache(ctx.configDir) ?? { updatedAt: 0, b: {}, accounts: {} }
+  const key = row.model + "|" + row.account
+  const prev = isPlainObject(current.accounts[key]) ? current.accounts[key] : {}
+  const calls = Number(prev.calls) || 0
+  const next = {
+    updatedAt: Date.now(),
+    b: isPlainObject(current.b) ? { ...current.b } : {},
+    accounts: {
+      ...(isPlainObject(current.accounts) ? current.accounts : {}),
+      [key]: {
+        model: row.model,
+        account: row.account,
+        lastSpeed: row.speed,
+        lastAt: row.at,
+        // 单次 probe 不改 calls（那是账本的计数，不是我们的）；保留原值
+        calls,
+        verdict: prev.verdict || "unknown",
+        // 来源标记：面板据此知道「这个号测过了」，下次默认跳过
+        source: "probe",
+        testedAt: row.at,
+      },
+    },
+  }
+  writeSpeedCache(ctx.configDir, next)
+}
+
+/**
+ * uid → 手机号（速率表按**手机号**索引，与 `usage/requests` 的 `providerAccount` 同口径）。
+ *
+ * @param {any} ctx
+ * @param {string} uid
+ */
+function phoneOf(ctx, uid) {
+  const account = readMagpieAuth(ctx.configDir).find((a) => String(a.uid) === String(uid))
+  return String(account?.phone ?? "").trim()
+}
+
+/**
+ * `POST /api/speed/refresh {uid}` → **也走刷新任务**（1 个 uid 的 job）。
  *
  * 用户会狂点不同行的「查余额」。以前每次都直接发一次上游请求 —— 连点 20 行
  * 就是 20 个并发请求，一样会被限流。现在统一进队列：全局并发槽 + 相邻启动
@@ -2861,6 +3057,32 @@ function safeReceipt(value, session) {
     .map(([key, item]) => [key.replaceAll(session, "[redacted]"), safeReceipt(item, session)]))
 }
 
+/**
+ * 所有「上游可用」的号：路由状态为 clean / unknown 的（routed / expired / exhausted 不派活）。
+ *
+ * 「测试速率」只测能真接活的号 —— 测一个已被判 routed 的号没有意义，还会白扣积分。
+ *
+ * @param {any} ctx
+ * @returns {{uid: string}[]}
+ */
+async function usableAccounts(ctx) {
+  const accounts = [...new Map(readMagpieAuth(ctx.configDir).map((a) => [a.uid, a])).values()]
+  // 路由状态模块是**动态加载**的（缺失即 null）—— 拿不到就当作「没有判定」，
+  // 全量返回。宁可多测几个号，也不因为一个辅助模块缺失把功能整块关掉。
+  const mods = await ensureRouteModules(ctx)
+  /** @type {Record<string, any>} */
+  let state = {}
+  if (mods) {
+    const read = mods.readRouteState(ctx.configDir)
+    const raw = read && typeof read === "object" && "data" in read ? read.data : read
+    if (isPlainObject(raw)) state = raw
+  }
+  return accounts.filter((a) => {
+    const verdict = state[a.uid]?.verdict
+    return verdict === "clean" || verdict === "unknown" || verdict === undefined
+  })
+}
+
 function selectedAccounts(ctx, params) {
   const accounts = [...new Map(readMagpieAuth(ctx.configDir).map((a) => [a.uid, a])).values()]
   if (!params.has("uids")) return accounts
@@ -2890,12 +3112,18 @@ export const PANEL_SETTINGS_DEFAULTS = Object.freeze({
   balanceConcurrency: 2,
   tasksConcurrency: 2,
   inviteConcurrency: 2,
+  // 「测试速率」的并发：同时向多少个号发真实请求。默认 20（用户拍板）。
+  // 这是**真打上游**，并发越高风控越明显；上限由 concurrencyFor 的整数校验兜住。
+  speedConcurrency: 20,
   // 每次真实调用之间的启动间隔（毫秒，0 = 不等待；不是并发，是保护）
   gapMs: 300,
   // 判定自动生效：检测完成后自动重拉 magpie 模型列表
   autoApply: true,
   // magpie 可执行文件路径；空 = 自动探测
   magpiePath: "",
+  // 读 magpie 网关接口（/v1/magpie/usage/requests）用的 gateway key。
+  // 空 = 先读 settings.json 的 lanKey（本机网关的自有 key），全都没有就退回匿名请求。
+  gatewayKey: "",
   batchSkipChecked: true,
   ledgerReads: 3,
   // 切回窗口时是否重读本地缓存。**默认关**：用户原话「禁止自动刷新，因为发请求都有风险」——
@@ -2920,6 +3148,9 @@ const CONCURRENCY_KEYS = Object.freeze({
   usage: "balanceConcurrency",
   tasks: "tasksConcurrency",
   invite: "inviteConcurrency",
+  // 测试速率 的并发：真的向上游发对话，所以它有自己那条设置（默认 20），
+  // 不与余额/任务复用 —— 那两类是只读查询，混用会让人调一个键影响两种风险。
+  speed: "speedConcurrency",
 })
 
 /** 设置里所有「并发」类键（含旧别名 batchConcurrency）。 */
@@ -2928,6 +3159,7 @@ const CONCURRENCY_KEY_LIST = Object.freeze([
   "balanceConcurrency",
   "tasksConcurrency",
   "inviteConcurrency",
+  "speedConcurrency",
   "batchConcurrency",
 ])
 
@@ -2966,7 +3198,8 @@ export function concurrencyFor(kind, settings) {
   let value = key ? data[key] : undefined
   if (value === undefined && kind === "route") value = data.batchConcurrency
   const n = Number(value)
-  return Number.isInteger(n) && n >= 1 ? n : 2
+  if (!Number.isInteger(n) || n < 1) return kind === "speed" ? 20 : 2
+  return n
 }
 
 /** 启动间隔（毫秒）：`gapMs` 设置，默认 300。 */
@@ -2986,6 +3219,10 @@ function validPanelSetting(key, value) {
   if (key === "focusRefresh") return typeof value === "boolean"
   // T-62：按速率跳过慢号。读侧见 `src/speed-cache.mjs` 的 `readSpeedSkipSetting`。
   if (key === "speedSkip") return typeof value === "boolean"
+  if (key === "speedConcurrency") return Number.isInteger(value) && value >= 1 && value <= 100
+  // 网关 key：只允许 magpie 的 key 形态（`sk-magpie-key-…` / `sk-magpie-revoked-…`），
+  // 空串 = 交回网关自动判定。不做长度魔法，长度上限只为防呆。
+  if (key === "gatewayKey") return typeof value === "string" && value.length <= 4096 && /^[\w.~-]*$/.test(value)
   return false
 }
 
@@ -3086,6 +3323,8 @@ async function savePanelSettings(req, res, ctx) {
   "magpiePath",
   "focusRefresh",
   "speedSkip",
+  "speedConcurrency",
+  "gatewayKey",
 ]
   if (!isPlainObject(input) || !Object.keys(input).length) {
     return sendJson(res, 400, { error: `仅接受 ${accepted.join("/")}，值必须合法` })
