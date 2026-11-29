@@ -666,7 +666,8 @@ async function pollJob(kind) {
     const who = state.accounts.find((r) => r.uid === uid)?.phone || uid
     // 测速的结果是数字，必须把数写进日志：只说「✓ 成功了」等于没测
     if (kind === "speed" && !result.error && Number(result.speed) > 0) {
-      log(JOB_LABEL[kind], `✓ ${who}：${num(result.speed)} tok/s（out ${num(result.out)} / ${(Number(result.flowMs) / 1000).toFixed(1)}s，首字 ${(Number(result.ttftMs) / 1000).toFixed(1)}s，模型 ${result.model || "?"}）`)
+      const basis = result.basis === "stream" ? "流式" : "整体"
+      log(JOB_LABEL[kind], `✓ ${who}：${num(result.speed)} tok/s（${basis} out ${num(result.out)} / ${(Number(result.flowMs) / 1000).toFixed(1)}s，首字 ${(Number(result.ttftMs) / 1000).toFixed(1)}s，模型 ${result.model || "?"}）`)
     } else if (result.error || result.ok === false) {
       log(JOB_LABEL[kind], `✗ ${who}：${result.error || result.message || "失败"}`)
     } else if (result.message) {

@@ -58,62 +58,120 @@ export const PROBE_TIMEOUT_MS = 180_000
  * @property {string} [error]       失败原因（有它就没有 speed）
  */
 
+/** 单行速率的物理上限（tok/s）：真实解码峰值 300–500，1000 已是保守上限。 */
+const MAX_SPEED = 1000
+
 /**
- * 从一段 SSE 文本里量速率。**纯函数**，测试直接喂字符串。
+ * 从一段响应体里量速率。**纯函数**，测试直接喂字符串。
+ *
+ * # 速率是「自己算」的，不依赖上游报 token
+ *
+ *	token：优先用上游 usage.completion_tokens；没有就自己数 content / reasoning_content
+ *	       的字符数 ÷ 2（保守）。**绝不因为上游没给 usage 就说「测不出来」**。
+ *	时间：自己掐表。能分开「首字 / 读完」就用流动耗时（更接近解码吞吐），
+ *	       否则退回**端到端总耗时**（上游一次性返回时也只能这么算）。
+ *
+ * 之前「响应里没有可计量的输出」的根因就是把「首字之后的时间」当唯一分母：
+ * 上游把整段响应一次吐完时，首字≈读完 ⇒ 分母≈0 ⇒ 判成没有输出。这是**测法**的错，
+ * 不是号的错。现在只要拿到正文就一定能算出一个（更保守的）速率。
  *
  * @param {string} text  完整响应体（SSE 或普通 JSON）
- * @param {{t0:number, t1:number|null, t2:number}} clock  三个计时点
+ * @param {{t0:number, t1:number|null, t2:number, reads?:number}} clock 计时点
  * @returns {ProbeResult}
  */
 export function measureSse(text, clock) {
-  const { t0, t1, t2 } = clock
+  const { t0, t2 } = clock
+  const t1 = clock.t1 ?? null
+  const raw = String(text ?? "")
   let out = Number.NaN
   let model = ""
   let chars = 0
-  let sawDelta = false
-  let lastNonEmptyAt = t1 ?? null
+  let sawText = false
+  let upstreamError = ""
 
-  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+  /** 取一个 chunk 里的正文与 usage（SSE 的 delta 与普通 JSON 的 message 都认）。 */
+  const eat = (chunk) => {
+    if (!chunk || typeof chunk !== "object") return
+    if (typeof chunk.model === "string" && chunk.model) model = chunk.model
+    const completion = Number(chunk?.usage?.completion_tokens)
+    if (Number.isFinite(completion) && completion > 0) out = completion
+    const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined
+    const d = choice?.delta ?? choice?.message
+    for (const key of ["content", "reasoning_content"]) {
+      const piece = d?.[key]
+      if (typeof piece === "string" && piece.length > 0) {
+        sawText = true
+        chars += piece.length
+      }
+    }
+  }
+
+  // ① 先按 SSE 逐行解（正常流式）
+  let sawSse = false
+  for (const rawLine of raw.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line.startsWith("data:")) continue
     const payload = line.slice(5).trim()
     if (!payload || payload === "[DONE]") continue
-    /** @type {any} */
-    let chunk
+    sawSse = true
     try {
-      chunk = JSON.parse(payload)
+      eat(JSON.parse(payload))
     } catch {
-      continue
-    }
-    if (typeof chunk?.model === "string" && chunk.model) model = chunk.model
-    // 上游有时只在最后一块给 usage
-    const completion = Number(chunk?.usage?.completion_tokens)
-    if (Number.isFinite(completion) && completion > 0) out = completion
-    const choice = Array.isArray(chunk?.choices) ? chunk.choices[0] : undefined
-    const piece = choice?.delta?.content
-    if (typeof piece === "string" && piece.length > 0) {
-      sawDelta = true
-      chars += piece.length
+      // 半截/无关片段：跳过
     }
   }
 
-  // 上游没报 token 时按字符估：中文 1 字 ≈ 0.5~0.7 token，取 0.5 是**保守**下限，
-  // 宁可把速率说低，也不把号说快（速率高的号会被优先派活，错了要付真实代价）。
-  if (!Number.isFinite(out) || out <= 0) out = sawDelta ? Math.round(chars / 2) : 0
+  // ② 不是 SSE 就按整段 JSON 解（上游忽略了 stream，一次性返回）
+  if (!sawSse) {
+    try {
+      const obj = JSON.parse(raw)
+      // 上游业务错误（HTTP 200 + code/desc）：把原话报出来，别吞成「没有输出」
+      if (obj && (obj.code || obj.error) && !obj.choices) {
+        upstreamError = String(obj.desc || obj.error?.message || obj.error || "").slice(0, 160)
+      } else {
+        eat(obj)
+      }
+    } catch {
+      // 不是 JSON —— 交给下面判空
+    }
+  }
 
-  const flowMs = lastNonEmptyAt !== null && t2 > lastNonEmptyAt ? t2 - lastNonEmptyAt : 0
-  const ttftMs = t1 !== null ? t1 - t0 : 0
-  if (out <= 0 || flowMs <= 0) {
-    return { speed: 0, out, flowMs, ttftMs, totalMs: t2 - t0, model, error: "响应里没有可计量的输出" }
+  // token：上游没报就自己数（中文 ≈ 0.5~0.7 token/字，取 0.5 是保守下限）
+  if (!Number.isFinite(out) || out <= 0) out = sawText ? Math.max(1, Math.round(chars / 2)) : 0
+
+  const totalMs = Math.max(0, t2 - t0)
+  const ttftMs = t1 !== null ? Math.max(0, t1 - t0) : 0
+
+  if (out <= 0) {
+    return {
+      speed: 0, out: 0, flowMs: 0, ttftMs, totalMs, model, basis: "none",
+      error: upstreamError ? `上游返回：${upstreamError}` : "响应里没有正文（空回复或纯错误）",
+    }
   }
-  return {
-    speed: Math.round((out / (flowMs / 1000)) * 10) / 10,
-    out,
-    flowMs,
-    ttftMs,
-    totalMs: t2 - t0,
-    model,
+
+  // 分母：优先「首字之后」的流动耗时；但只有**多块到齐**才算流式，
+  // 一次读完（reads<2 或 间隔过小）时用端到端总耗时，避免分母≈0 把速率吹爆。
+  let flowMs = totalMs
+  let basis = "total"
+  if (t1 !== null && t2 > t1) {
+    const f = t2 - t1
+    const streamed = (Number(clock.reads) || 0) >= 2 && f >= 100
+    const cand = f > 0 ? out / (f / 1000) : Infinity
+    if (streamed && cand > 0 && cand <= MAX_SPEED) {
+      flowMs = f
+      basis = "stream"
+    }
   }
+  if (flowMs <= 0) {
+    return { speed: 0, out, flowMs: 0, ttftMs, totalMs, model, basis: "none", error: "计时异常（总耗时为 0）" }
+  }
+
+  let speed = Math.round((out / (flowMs / 1000)) * 10) / 10
+  // 兜底：连端到端都算出「物理上不可能」的速率，说明 out 估高了 —— 压到上限
+  if (!Number.isFinite(speed) || speed <= 0) speed = 0
+  if (speed > MAX_SPEED) speed = MAX_SPEED
+
+  return { speed, out, flowMs, ttftMs, totalMs, model, basis }
 }
 
 /**
@@ -124,6 +182,7 @@ export function measureSse(text, clock) {
  *
  * @param {object} opts
  * @param {(body: string, signal: AbortSignal) => Promise<Response>} opts.send
+ * @param {(messages: any[], model: string) => any} [opts.buildBody] 用真实客户端 body（流式 + usage）
  * @param {string} [opts.model]  请求的模型名
  * @param {string} [opts.prompt] 默认 {@link PROBE_PROMPT}
  * @param {number} [opts.timeoutMs]
@@ -133,12 +192,14 @@ export function measureSse(text, clock) {
 export async function probeSpeed(opts) {
   const now = typeof opts.now === "function" ? opts.now : Date.now
   const prompt = String(opts.prompt ?? PROBE_PROMPT)
-  const body = JSON.stringify({
-    model: String(opts.model ?? ""),
-    stream: true,
-    max_tokens: 4096,
-    messages: [{ role: "user", content: prompt }],
-  })
+  const model = String(opts.model ?? "")
+  const messages = [{ role: "user", content: prompt }]
+  // 优先用调用方给的真实客户端 body（含 stream 与 stream_options.include_usage），
+  // 这样上游才会**真的按流式返回**、并在末尾带 usage —— 与真实对话一模一样的请求。
+  const body =
+    typeof opts.buildBody === "function"
+      ? JSON.stringify(opts.buildBody(messages, model))
+      : JSON.stringify({ model, stream: true, stream_options: { include_usage: true }, max_tokens: 4096, messages })
 
   const t0 = now()
   const signal = AbortSignal.timeout(Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : PROBE_TIMEOUT_MS)
@@ -157,9 +218,10 @@ export async function probeSpeed(opts) {
     }
   }
 
-  // 逐块读，第一块非空 delta 记 t1；读完记 t2 —— 这样 flow_ms 才是真实的解码耗时，
-  // 而不是「整段响应回来之后再算」。
+  // 逐块读，自己掐两个点：t1=第一段**正文**到达，t2=读完。
+  // 但上游可能一次把整段吐完（非流式 / 被缓冲），那样 t1≈t2 —— 交给 measureSse 用总耗时兜底。
   let t1 = null
+  let reads = 0
   const parts = []
   try {
     const reader = resp.body?.getReader?.()
@@ -170,11 +232,14 @@ export async function probeSpeed(opts) {
         if (done) break
         const piece = decoder.decode(value, { stream: true })
         if (!piece) continue
-        if (t1 === null && /"content"\s*:\s*"[^"]/.test(piece)) t1 = now()
+        reads += 1
+        // content 或 reasoning_content 任一先到都算「开始出字」
+        if (t1 === null && /"(content|reasoning_content)"\s*:\s*"[^"]/.test(piece)) t1 = now()
         parts.push(piece)
       }
       parts.push(decoder.decode())
     } else {
+      reads = 1
       parts.push(await resp.text())
       t1 = now()
     }
@@ -185,5 +250,5 @@ export async function probeSpeed(opts) {
     }
   }
   const t2 = now()
-  return measureSse(parts.join(""), { t0, t1, t2 })
+  return measureSse(parts.join(""), { t0, t1, t2, reads })
 }

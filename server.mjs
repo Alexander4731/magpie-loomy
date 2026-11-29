@@ -40,6 +40,7 @@ import { fileURLToPath } from "node:url"
 import { PROVIDER, DEFAULT_BASE_URL, CHAT_PATH, CLIENT_USER_AGENT } from "./src/constants.mjs"
 import { DS41_MODEL_ID } from "./src/route.mjs"
 import { chatHeaders } from "./src/auth-headers.mjs"
+import { buildClientBody } from "./src/client-body.mjs"
 
 import { shortUID, deriveUID } from "./src/credential.mjs"
 import {
@@ -2055,6 +2056,8 @@ async function probeOneAccount(ctx, uid, model) {
     const result = await probeSpeed({
       model,
       timeoutMs: PROBE_TIMEOUT_MS,
+      // 用真实客户端 body（stream + stream_options.include_usage）：上游才会真按流式返回、末尾带 usage
+      buildBody: (messages, m) => buildClientBody({ messages, model: m }),
       send: (body, signal) => {
         const headers = new Headers()
         headers.set("User-Agent", CLIENT_USER_AGENT)
