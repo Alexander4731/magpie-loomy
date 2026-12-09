@@ -499,60 +499,29 @@ export function makeLoaderHook(opts = {}) {
      *
      * 二者不一致 = 上游偷偷换了模型（付 2× 拿 spark）。这正是要抓的东西。
      *
-     * # ⚠ 读法（这是本文件最危险的一段代码，改之前先读完）
-     *
-     * `Response.clone()` **绝不能用**：它与原响应共享底层流，读到 EOF 会压平
-     * 时间轴（T-28 真机事故）。所以用 `body.tee()`：
-     *
-     *	[a, b] = stream.tee()
-     *	 → 宿主读 `a`
-     *	 → 我们只读 `b`，拿到首个 model 就 `cancel()`
-     *
-     * # ⚠⚠ 为什么必须返回**箭头闭包**而不是普通函数（真机回归一次）
-     *
-     * tee 是「把一条流拆成两条，谁先拉谁就带动缓冲区」。第一版直接把 `a` 塞回
-     * `resp.body`（`defineProperty`），看似没变，实际造出两个问题：
-     *
-     *	① `Response.text()/json()` 读的是**内部槽**而不是 `body` 访问器 ——
-     *	   原对象一旦被 tee 过，`text()` 立刻抛 `Body is unusable`。宿主（magpie）
-     *	   恰恰会调 `text()` / `json()`，于是每一次普通对话都变成失败响应。
-     *	② 我们这支读者的拉取节奏会**决定** `a` 何时被填 —— 观察分支不读，
-     *	   `a` 就一直等（因为 tee 的缓冲上限把底层流顶住）。
-     *
-     * 正确做法：返回一个**自己 new 出来的 Response**（`new Response(a, …)` 的读法
-     * 是「从 a 拉」，不存在内部槽问题），并且**主动把 `a` 泵给它的输出**：
-     * 这样我们这支读者永远有数据可读，而宿主那支完全按上游节奏前进。
+     * 模型与最终用量随宿主读取解析，读取速度由下游决定。
+     * 新 Response 使用同一条读取链路，取消时关闭上游 reader。
      *
      * @param {Response} resp 上游原始响应（**已在被宿主读取**的那个）
      * @param {{requested: string, uid: string}} input
      * @returns {Response|null} 需要替换时返回新响应；不需要观察时返回 null
      */
-    function teeServedModel(resp, { requested, uid }) {
+    function observeServedModel(resp, { requested, uid }) {
       try {
         if (!configDir || !uid || !requested) return null
         if (Number(resp?.status) !== 200) return null
         if (!isStreamResponse(resp)) return null
         const stream = resp.body
-        if (!stream || typeof stream.tee !== "function") return null
+        if (!stream || typeof stream.getReader !== "function") return null
 
-        // ⚠ tee 必须在宿主开始读**之前**调（本函数就在 fetch 返回前同步调用）。
-        const [forHost, forPeek] = stream.tee()
-
-        // 同一个观察分支里顺便读 `usage.points_consumed`：上游只在**最后一个**
-        // usage 块里给这个数，所以要读到流结束（不能像 model 那样读到就停）。
-        // 这样「额度推算」不需要任何额外请求 —— 见 `recordConsumedPoints`。
-        void watchServedAndUsage(forPeek)
-          .then(({ served, pointsConsumed }) => {
-            if (served) {
-              void applyServedModel({ configDir, uid, requested, served, routeStore: storeOpt, log: { warn }, now }).catch(() => {})
-            }
-            if (pointsConsumed > 0) {
-              void recordConsumedPoints({ configDir, uid, points: pointsConsumed, log: { warn } }).catch(() => {})
-            }
-          })
-          .catch(() => {})
-
-        return ResponseWithTeedBody(resp, forHost)
+        return observeServedAndUsage(resp, ({ served, pointsConsumed }) => {
+          if (served) {
+            void applyServedModel({ configDir, uid, requested, served, routeStore: storeOpt, log: { warn }, now }).catch(() => {})
+          }
+          if (pointsConsumed > 0) {
+            void recordConsumedPoints({ configDir, uid, points: pointsConsumed, log: { warn } }).catch(() => {})
+          }
+        })
       } catch {
         // 旁路证据失败绝不能影响响应：调用方继续用原 resp
         return null
@@ -649,7 +618,7 @@ export function makeLoaderHook(opts = {}) {
       //
       // ⚠ 必须在**返回给宿主之前**同步调用（tee 要在宿主开始读流之前发生）。
       if (!url.includes(IMAGE_PATH_HINT) && requestedModel) {
-        const teed = teeServedModel(resp, { requested: requestedModel, uid: callUid })
+        const teed = observeServedModel(resp, { requested: requestedModel, uid: callUid })
         if (teed) out = teed
       }
 
@@ -786,6 +755,49 @@ export const USAGE_PEEK_LIMIT_BYTES = 32 << 20
 
 /** 只为解析 `points_consumed` 而保留的尾部窗口（多块 JSON 不会超它）。 */
 export const USAGE_TAIL_BYTES = 8192
+
+/** 随宿主读取解析模型和用量，保持原流背压；统计只保留固定尾部窗口。 */
+export function observeServedAndUsage(resp, report) {
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder()
+  const deadline = Date.now() + MODEL_PEEK_TIMEOUT_MS
+  let served = "", pointsConsumed = 0, tail = "", bytes = 0, reported = false
+  const finish = () => {
+    if (reported) return
+    reported = true
+    try { Promise.resolve(report({ served, pointsConsumed })).catch(() => {}) } catch {}
+  }
+  const release = () => { try { reader.releaseLock() } catch {} }
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { value, done } = await reader.read()
+        if (done) { finish(); release(); controller.close(); return }
+        if (!reported) {
+          if (Date.now() >= deadline) finish()
+          else {
+            const part = value.subarray(0, USAGE_PEEK_LIMIT_BYTES - bytes)
+            bytes += part.byteLength
+            const piece = decoder.decode(part, { stream: true })
+            if (!served) served = extractFirstModel(tail + piece)
+            tail = (tail + piece).slice(-USAGE_TAIL_BYTES)
+            const points = extractPointsConsumed(tail)
+            if (points > 0) pointsConsumed = points
+            if (bytes >= USAGE_PEEK_LIMIT_BYTES) finish()
+          }
+        }
+        controller.enqueue(value)
+      } catch (error) {
+        finish(); release(); controller.error(error)
+      }
+    },
+    async cancel(reason) {
+      finish()
+      try { await reader.cancel(reason) } finally { release() }
+    },
+  }, { highWaterMark: 0 })
+  return new Response(body, { status: resp.status, statusText: resp.statusText, headers: resp.headers })
+}
 
 /**
  * 从一段 SSE 文本里取出**第一个** `data:` 的 JSON 的 `model` 字段。
