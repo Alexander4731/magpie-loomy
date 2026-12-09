@@ -608,18 +608,15 @@ export function makeLoaderHook(opts = {}) {
       /** @type {Response} 交给宿主的响应（默认就是上游那个） */
       let out = resp
 
-      // ── 实际服务模型（旁路读取，绝不改行为）──
+      // ── 随宿主读取观察实际服务模型 ──
       //
       // 只在 200、对话接口、**且响应真的是流**时才看：
       //	· 429/5xx 那一轮根本没有「实际服务模型」可言；
-      //	· 非流式 JSON（`application/json`）由下面的 sign-in peek **整读**，
-      //	  提前 tee 会把那一次整读变成「Body has already been read」——
-      //	  而这类响应的正文本来就带 `model`，不需要再观察。
-      //
-      // ⚠ 必须在**返回给宿主之前**同步调用（tee 要在宿主开始读流之前发生）。
+      //	· 非流式 JSON（`application/json`）由下面的 sign-in peek 整读，
+      //	  正文本来就带 `model`，不需要再观察。
       if (!url.includes(IMAGE_PATH_HINT) && requestedModel) {
-        const teed = observeServedModel(resp, { requested: requestedModel, uid: callUid })
-        if (teed) out = teed
+        const observed = observeServedModel(resp, { requested: requestedModel, uid: callUid })
+        if (observed) out = observed
       }
 
       // ── 429 = 瞬时限流，**不是封号** ──
@@ -689,21 +686,7 @@ export function makeLoaderHook(opts = {}) {
 export const PEEK_LIMIT_BYTES = 4096
 
 /**
- * 这个响应是不是**流**（`text/event-stream`，或没声明类型但有 body）。
- *
- * # 为什么这条判据很重要（T-38 真机回归）
- *
- * 旁路观察首块模型要用 `body.tee()`。而同一个 200 如果 Content-Type 是
- * `application/json`，下面的 sign-in peek 会**整读**它 —— tee 之后 `resp.body`
- * 指向我们换上的那一支，`resp.clone().text()` 立刻抛
- * `Body is unusable: Body has already been read`，于是**每一次普通 JSON 对话
- * 都变成了登录失效的错误响应**（真机表现为整批请求 401 式失败）。
- *
- * 所以两条路必须互斥：
- *
- *	流（text/event-stream / 未声明类型） → 旁路观察首块，**绝不 clone**
- *	JSON                                 → sign-in peek 整读，**绝不 tee**
- *
+ * 流式响应随宿主读取观察模型与用量；JSON 响应由 sign-in peek 整读。
  * @param {Response} resp
  * @returns {boolean}
  */
@@ -717,26 +700,10 @@ export function isStreamResponse(resp) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// 「实际由哪个模型服务」的旁路观察 —— 只读、限量、绝不 cancel 原流
+// 「实际由哪个模型服务」与用量观察
 // ─────────────────────────────────────────────────────────────────────────
-//
-// # 事实（真机实测，stream:true）
-//
-//	POST /api/v1/chat/completions  →  text/event-stream
-//	data: {"object":"chat.completion.chunk","model":"deepseek-v4-flash-1017",
-//	       "choices":[{"delta":{"reasoning_content":"The"}}]}
-//
-// **每个 chunk 都带 `model`**，就是这一轮真实服务我们的模型。所以「上游有没有
-// 偷偷换模型」不必再另打一次 `/points/by-turn` —— 响应体已经把答案送到手边。
-//
-// # 两条红线（与 T-28 / T-29 的教训同源）
-//
-//	① **绝不 `Response.clone()`**：clone 出来的两支共享同一条底层流，读到 EOF
-//	   会把 chunk 全缓冲、压平时间轴 ⇒ magpie 的 decode_ms 变成空值。
-//	② **绝不 `reader.cancel()`**：取消会连坐到上游 source。
-//
-// 安全做法是 `body.tee()`：第二支是**独立的** ReadableStream，读到首个带 model
-// 的 chunk 就 `stop()`（只结束它自己），宿主那一支完全不受影响。
+// 生产响应通过 observeServedAndUsage 随下游拉取；独立观察分支的 helper
+// 保留给既有调用方，不能用于先于宿主消费整条响应。
 
 /** 观察首块模型时最多缓冲多少字节（SSE 的首个 data 行远小于它）。 */
 export const MODEL_PEEK_LIMIT_BYTES = 4096
